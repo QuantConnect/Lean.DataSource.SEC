@@ -101,6 +101,7 @@ namespace QuantConnect.DataProcessing
             catch (Exception err) 
             {
                 Log.Error(err, $"DataProcessing.Main(): {processingDate} Exception occurred while downloading SEC data");
+                return 1;
             }
 
             timer.Restart();

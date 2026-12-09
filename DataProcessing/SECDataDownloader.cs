@@ -65,7 +65,12 @@ namespace QuantConnect.DataProcessing
         internal TimeSpan ArchiveRetryDelay = TimeSpan.FromSeconds(10);
 
         /// <summary>
-        /// Longest wait for the body of a refused archive request, which is read only to be logged.
+        /// Wait before retrying a refused daily index that EDGAR lists, or a rate-limited request.
+        /// </summary>
+        internal TimeSpan IndexRetryDelay = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// Longest wait for the body of a refused request, which is read only to be logged.
         /// </summary>
         /// <remarks>
         /// <see cref="HttpClient.Timeout"/> stops at the headers of a <see cref="HttpCompletionOption.ResponseHeadersRead"/>
@@ -146,11 +151,6 @@ namespace QuantConnect.DataProcessing
                     // instead of starting from zero, the final File.Move is a same-volume rename,
                     // and failed runs leave no orphaned Guid-named partials in the temp directory.
                     var tmpFile = $"{rawFile}.tmp";
-
-                    // We can access the index files for any given date and filter by form type
-                    var dailyIndexTmp = new FileInfo(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.idx"));
-                    var dailyIndexRaw =
-                        new FileInfo(Path.Combine(rawDestination, "indexes", $"{currentDate:yyyyMMdd}.idx"));
 
                     var cacheKey = $"{currentDate.Year}/{quarter}";
                     SECReportIndexFile indexFile;
@@ -246,52 +246,11 @@ namespace QuantConnect.DataProcessing
                         }
                     }
 
-                    // Sometimes, requests to the SEC can fail for no apparent reason.
-                    // We implement retry logic here to mitigate that potential issue
-                    for (var retries = 0; retries < MaxRetries; retries++)
-                    {
-                        try
-                        {
-                            _indexGate.WaitToProceed();
-
-                            Log.Trace(
-                                $"SECDataDownloader.Download(): Downloading temp index manifest to: {dailyIndexTmp.FullName}");
-                            var indexBytes = client
-                                .GetByteArrayAsync(
-                                    $"{BaseUrl}/daily-index/{currentDate.Year}/{quarter}/master.{currentDate:yyyyMMdd}.idx")
-                                .SynchronouslyAwaitTaskResult();
-
-                            File.WriteAllBytes(dailyIndexTmp.FullName, indexBytes);
-
-                            if (dailyIndexRaw.Exists)
-                            {
-                                Log.Trace(
-                                    $"SECDataDownloader.Download(): Deleting existing index file manifest: {dailyIndexRaw.FullName}");
-                                dailyIndexRaw.Delete();
-                            }
-
-                            Log.Trace(
-                                $"SECDataDownloader.Download(): Moving temp index manifest to: {dailyIndexRaw.FullName}");
-                            dailyIndexTmp.MoveTo(dailyIndexRaw.FullName);
-
-                            Log.Trace(
-                                $"SECDataDownloader.Download(): Successfully downloaded master.{currentDate:yyyyMMdd}.idx");
-
-                            break;
-                        }
-                        catch (HttpRequestException err)
-                        {
-                            Log.Error(
-                                $"SECDataDownloader.Download(): Got error code {StatusOrMessage(err)} attempting to download index manifest for date {currentDate:yyyy-MM-dd} - retrying");
-                        }
-                        catch (Exception e)
-                        {
-                            Log.Error(e);
-                        }
-                    }
+                    var dailyIndexPath = Path.Combine(rawDestination, "indexes", $"{currentDate:yyyyMMdd}.idx");
+                    DownloadDailyIndex(client, currentDate, quarter, dailyIndexPath);
 
                     // Skip miscellaneous header rows because it is unstructured data
-                    var dailyIndexes = File.ReadAllLines(dailyIndexRaw.FullName).Skip(7);
+                    var dailyIndexes = File.ReadAllLines(dailyIndexPath).Skip(7);
 
                     // Increase max simultaneous HTTP connection count
                     ServicePointManager.DefaultConnectionLimit = 1000;
@@ -352,6 +311,105 @@ namespace QuantConnect.DataProcessing
                         previousCik = cik;
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Downloads the day's master index, which the reports converter needs to identify filings.
+        /// </summary>
+        internal void DownloadDailyIndex(HttpClient client, DateTime date, string quarter, string destination)
+        {
+            var directoryUrl = $"{BaseUrl}/daily-index/{date.Year}/{quarter}";
+            var name = $"master.{date:yyyyMMdd}.idx";
+            var tempPath = $"{destination}.{Guid.NewGuid()}.tmp";
+            var listingChecked = false;
+            bool? listed = null;
+            HttpStatusCode? lastStatus = null;
+            var lastError = "No download attempted";
+
+            for (var attempt = 1; attempt <= MaxRetries; attempt++)
+            {
+                try
+                {
+                    _indexGate.WaitToProceed();
+                    using var response = client.GetAsync($"{directoryUrl}/{name}", HttpCompletionOption.ResponseHeadersRead)
+                        .SynchronouslyAwaitTaskResult();
+                    lastStatus = response.StatusCode;
+                    if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.TooManyRequests)
+                    {
+                        throw new HttpRequestException(RefusalBody(response), null, response.StatusCode);
+                    }
+                    response.EnsureSuccessStatusCode();
+
+                    // With ResponseHeadersRead the client's timeout ends when the headers arrive.
+                    using var timeout = new CancellationTokenSource(client.Timeout);
+                    var bytes = response.Content.ReadAsByteArrayAsync(timeout.Token).SynchronouslyAwaitTaskResult();
+                    try
+                    {
+                        File.WriteAllBytes(tempPath, bytes);
+                        File.Move(tempPath, destination, true);
+                    }
+                    finally
+                    {
+                        File.Delete(tempPath);
+                    }
+                    Log.Trace($"SECDataDownloader.DownloadDailyIndex(): Successfully downloaded {name}");
+                    return;
+                }
+                catch (HttpRequestException err) when (err.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.TooManyRequests)
+                {
+                    // EDGAR can return 403 both for an unpublished index and for a listed file it refuses to serve.
+                    if (!listingChecked && err.StatusCode != HttpStatusCode.TooManyRequests)
+                    {
+                        listingChecked = true;
+                        listed = IsDailyIndexListed(client, directoryUrl, name);
+                        if (listed == false)
+                        {
+                            throw new InvalidOperationException($"EDGAR has not published the master index for {date:yyyy-MM-dd}: " +
+                                $"{name} is absent from {directoryUrl}/index.json (HTTP {StatusOrMessage(err)}).");
+                        }
+                    }
+
+                    var description = listed == true ? "EDGAR refused the listed index" : "EDGAR refused the index";
+                    lastError = $"{description}: {err.Message}";
+                    Log.Error($"SECDataDownloader.DownloadDailyIndex(): {name}, attempt {attempt}/{MaxRetries}, HTTP {StatusOrMessage(err)}: {lastError}");
+                    if (attempt < MaxRetries && (listed == true || err.StatusCode == HttpStatusCode.TooManyRequests))
+                    {
+                        Thread.Sleep(IndexRetryDelay);
+                    }
+                }
+                catch (Exception err)
+                {
+                    lastError = err.Message;
+                    Log.Error(err, $"SECDataDownloader.DownloadDailyIndex(): Failed to download {name} on attempt {attempt}/{MaxRetries}");
+                }
+            }
+
+            var status = lastStatus.HasValue ? $"HTTP {(int)lastStatus.Value}" : "no HTTP response";
+            throw new InvalidOperationException($"Failed to download the master index for {date:yyyy-MM-dd} after {MaxRetries} attempts ({status}): {lastError}");
+        }
+
+        /// <summary>
+        /// Checks the quarter listing once. An unreadable listing leaves publication unknown so the download can retry.
+        /// </summary>
+        private bool? IsDailyIndexListed(HttpClient client, string directoryUrl, string name)
+        {
+            var url = $"{directoryUrl}/index.json";
+            try
+            {
+                _indexGate.WaitToProceed();
+                var contents = client.GetStringAsync(url).SynchronouslyAwaitTaskResult();
+                var items = JsonConvert.DeserializeObject<SECReportIndexFile>(contents)?.Directory?.Items;
+                if (items == null || items.Any(item => string.IsNullOrEmpty(item?.Name)))
+                {
+                    throw new InvalidDataException("Expected directory.item with a name for each entry");
+                }
+                return items.Any(item => item.Name == name);
+            }
+            catch (Exception err)
+            {
+                Log.Error(err, $"SECDataDownloader.DownloadDailyIndex(): Quarter listing check failed for {url}");
+                return null;
             }
         }
 

@@ -14,6 +14,7 @@
 */
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -32,6 +33,18 @@ namespace QuantConnect.DataLibrary.Tests
     public class SECDataDownloaderTests
     {
         private const string Url = "https://www.sec.gov/Archives/edgar/Feed/2026/QTR4/20261116.nc.tar.gz";
+
+        /// <summary>Business day whose master index is requested by the tests.</summary>
+        private static readonly DateTime IndexDate = new DateTime(2026, 12, 7);
+
+        /// <summary>EDGAR's daily index directory for the test date.</summary>
+        private const string QuarterUrl = "https://www.sec.gov/Archives/edgar/daily-index/2026/QTR4/";
+
+        /// <summary>Expected request for the day's master index.</summary>
+        private const string MasterUrl = QuarterUrl + "master.20261207.idx";
+
+        /// <summary>Expected request to check whether the master index has been published.</summary>
+        private const string ListingUrl = QuarterUrl + "index.json";
 
         [TestCase(HttpStatusCode.Forbidden, "application/xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
@@ -152,9 +165,95 @@ namespace QuantConnect.DataLibrary.Tests
             }
         }
 
+        /// <summary>
+        /// An absent name in a readable listing ends the download after the first refusal.
+        /// </summary>
+        [Test]
+        public void DownloadDailyIndexThrowsWhenEdgarHasNotPublishedTheIndex()
+        {
+            var handler = new StubHandler(Response(HttpStatusCode.Forbidden, "AccessDenied"), Listing("master.20261204.idx"));
+            using var client = new HttpClient(handler);
+            var downloader = new SECDataDownloader { IndexRetryDelay = TimeSpan.Zero };
+            var destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.idx");
+
+            var error = Assert.Throws<InvalidOperationException>(() => downloader.DownloadDailyIndex(client, IndexDate, "QTR4", destination));
+
+            Assert.IsTrue(error.Message.Contains("not published"), error.Message);
+            Assert.IsTrue(error.Message.Contains("2026-12-07"), error.Message);
+            Assert.AreEqual(new[] { MasterUrl, ListingUrl }, handler.Requests);
+            Assert.IsFalse(File.Exists(destination));
+        }
+
+        /// <summary>
+        /// A listed index can become readable on a later attempt.
+        /// </summary>
+        [Test]
+        public void DownloadDailyIndexRetriesAListedIndexUntilItSucceeds()
+        {
+            var handler = new StubHandler(Response(HttpStatusCode.Forbidden, "First refusal"), Listing("master.20261207.idx"),
+                Response(HttpStatusCode.Forbidden, "Second refusal"), Response(HttpStatusCode.OK, "daily index contents"));
+            using var client = new HttpClient(handler);
+            var downloader = new SECDataDownloader { IndexRetryDelay = TimeSpan.Zero };
+            var destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.idx");
+            try
+            {
+                downloader.DownloadDailyIndex(client, IndexDate, "QTR4", destination);
+
+                Assert.AreEqual(new[] { MasterUrl, ListingUrl, MasterUrl, MasterUrl }, handler.Requests);
+                Assert.AreEqual("daily index contents", File.ReadAllText(destination));
+            }
+            finally
+            {
+                File.Delete(destination);
+            }
+        }
+
+        /// <summary>
+        /// Persistent refusals report EDGAR's last response when the attempt budget is exhausted.
+        /// </summary>
+        [Test]
+        public void DownloadDailyIndexThrowsWithTheLastRefusalForAListedIndex()
+        {
+            var handler = new StubHandler(Response(HttpStatusCode.Forbidden, "First refusal"), Listing("master.20261207.idx"),
+                Response(HttpStatusCode.Forbidden, "Request rate threshold exceeded"));
+            using var client = new HttpClient(handler);
+            var downloader = new SECDataDownloader { MaxRetries = 2, IndexRetryDelay = TimeSpan.Zero };
+            var destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.idx");
+
+            var error = Assert.Throws<InvalidOperationException>(() => downloader.DownloadDailyIndex(client, IndexDate, "QTR4", destination));
+
+            Assert.IsTrue(error.Message.Contains("2026-12-07"), error.Message);
+            Assert.IsTrue(error.Message.Contains("listed index"), error.Message);
+            Assert.IsTrue(error.Message.Contains("403"), error.Message);
+            Assert.IsTrue(error.Message.Contains("Request rate threshold exceeded"), error.Message);
+            Assert.AreEqual(new[] { MasterUrl, ListingUrl, MasterUrl }, handler.Requests);
+            Assert.IsFalse(File.Exists(destination));
+        }
+
+        /// <summary>Creates a quarter listing with a single named index.</summary>
+        private static HttpResponseMessage Listing(string name)
+        {
+            return Response(HttpStatusCode.OK, "{\"directory\":{\"item\":[{\"name\":\"" + name + "\"}]}}");
+        }
+
+        /// <summary>Creates one response in a scripted sequence of EDGAR requests.</summary>
+        private static HttpResponseMessage Response(HttpStatusCode status, string body)
+        {
+            return new HttpResponseMessage(status) { Content = new StringContent(body) };
+        }
+
         private class StubHandler : HttpMessageHandler
         {
             private readonly Func<HttpResponseMessage> _respond;
+
+            /// <summary>URLs requested in order, including any retries.</summary>
+            public List<string> Requests { get; } = new List<string>();
+
+            /// <summary>Serves each response once in the given order.</summary>
+            public StubHandler(params HttpResponseMessage[] responses)
+                : this(new Queue<HttpResponseMessage>(responses).Dequeue)
+            {
+            }
 
             public StubHandler(Func<HttpResponseMessage> respond)
             {
@@ -163,6 +262,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
+                Requests.Add(request.RequestUri.AbsoluteUri);
                 return Task.FromResult(_respond());
             }
         }
